@@ -1,0 +1,7 @@
+# Install required libraries for the Domoticz-Life360-Tile plugin
+#
+# Version: 1.0.0
+# Author : S. Post
+#
+haversine==2.9.0
+curl_cffi==0.17.1
