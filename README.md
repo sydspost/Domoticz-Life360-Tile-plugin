@@ -1,4 +1,4 @@
-# Domoticz-Tile-plugin
+# Domoticz-Life360-Tile-plugin
 Domoticz - Tile plugin
 
 
@@ -12,21 +12,27 @@ Devices
 - All Tile trackers should be supported, only tested Tile Mate
 
 Configuration
-- Create a Tile account on www.tile.com, remember your emailadres en password, and fill in plugin settins
-
+- Create a Life360 account on www.life360.com, add a tile tracker</li>
+- Open a browser, press F12 for devTools, navigate to tab "Network", filter on "Token"
+- Log in to your Life360 account
+- copy the value behind AccessToken in the parameter "AccessToken"
+- Alter Minimum Distance in cm (default 2000cm ak 20m), the plugin polls your trackers frequenter when the distance between your home and tracker decreases. Minimum Distance prevents excessive api-calls when your tracker is near to your home
 Read the complete story on https://www.sydspost.nl/index.php/2025/01/18/domoticz-plugin-for-tile-trackers/
 
 Requirements
-- python 3.12.3 or later
+- python 3.11.0 or later
 - haversine library (https://pypi.org/project/haversine/)
-- Tile account
+- curl-cffi library (https://pypi.org/project/curl-cffi/)
+- json library (https://pypi.org/project/jsons/)
+- Life360 account
+- Tile tracker
 
 Installation
-- pip3 install -u haversine
 - cd ~/domoticz/plugins/
-- git clone https://github.com/sydspost/Domoticz-Tile-plugin.git
-- mv Domoticz-Tile-plugin tile
-- chmod +x ./tile/plugin.py
+- git clone https://github.com/sydspost/Domoticz-Life360-Tile-plugin.git
+- mv Domoticz-Life360-Tile-plugin Life360
+- pip3 install -r Life360/requirements.txt
+- chmod +x ./Life360/plugin.py
   
-Tile account
-Create your Tile account on www.tile.com
+Life360 account
+Create your Life360 account on www.life360.com
