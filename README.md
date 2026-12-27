@@ -18,6 +18,7 @@ Configuration
 - copy the value behind AccessToken in the parameter "AccessToken"
 - Alter Minimum Distance in cm (default 2000cm ak 20m), the plugin polls your trackers frequenter when the distance between your home and tracker decreases. Minimum Distance prevents excessive api-calls when your tracker is near to your home
 Read the complete story on https://www.sydspost.nl/index.php/2025/01/18/domoticz-plugin-for-tile-trackers/
+The AccessToken can expire, is so, repeat above steps. Sadly enough the Life360 API doesn't support refresh of the token.
 
 Requirements
 - python 3.11.0 or later
