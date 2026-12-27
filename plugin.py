@@ -3,11 +3,11 @@
 # Life360 (Tile) 
 #
 # Author : Syds Post
-# Version: 2.0.0
-# Date   : 23-12-2026
+# Version: 2.0.1
+# Date   : 27-12-2026
 #
 """
-<plugin key="Life360" name="Life360" author="Syds Post" version="2.0.0" wikilink="http://https://www.sydspost.nl/index.php/2025/01/18/domoticz-plugin-for-tile-trackers/" externallink="https://www.life360.com/">
+<plugin key="Life360" name="Life360" author="Syds Post" version="2.0.1" wikilink="https://www.sydspost.nl/index.php/2025/01/18/domoticz-plugin-for-tile-trackers/" externallink="https://www.life360.com/">
     <description>
         <h2>Tile</h2><br/>
         This plugin collects the distance from your home to your Tile devices<br/>
@@ -47,34 +47,32 @@
 </plugin>
 """
 import Domoticz as Domoticz
-from curl_cffi import requests
 from haversine import haversine, Unit
 import time
-import threading
 import json
-from datetime import datetime, timezone
-import uuid
 import subprocess
 import sys
+import os
+import tempfile
 
 class BasePlugin:
-    enabled = False
-    homeLocation=()         # (lat, lon) of home address
-    url=None                # url of Life360 API
-    endpoint=None           # Life360 API's endpoint for tile devices
-    headers={}              # Life360 API's headers
-    runCounter=0            # # times heartbeat executed
-    maxRuns=150             # initial max time handlethread is executed
-    minDistance=2000        # Minimum distance for less frequent observations
 
     def __init__(self):
-        self.url='https://api-cloudfront.life360.com'
-        return
+        self.process = None
+        self.processStart = None
+        self.stdoutFile = None
+        self.stderrFile = None
+        self.stdinFile = None
+
+        self.homeLocation=()      # (lat, lon) of home address
+        self.runCounter = 0       # times heartbeat executed
+        self.maxRuns = 150        # initial max time handlethread is executed
+        self.minDistance = 2000   # Minimum distance for less frequent observations
+        self.timeout = 60
+        self.stopping = False
 
     def onStart(self):
         Domoticz.Log("Life360 (Tile) plugin started")
-        leastDistance=[]
-        distance=0
 
         if Parameters["Mode6"] != "0":
             Domoticz.Debugging(int(Parameters["Mode6"]))
@@ -102,74 +100,17 @@ class BasePlugin:
             self.homeLocation = (float(homeLocation[0]), float(homeLocation[1]))
             Domoticz.Log("Home location :" + str(self.homeLocation))
 
-        # Get Tile devices
-        try:
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    Parameters["HomeFolder"] + "life360.py"
-                ],
-                input=Parameters["Mode1"] + "\n",
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=True
-            )
-
-            data = json.loads(result.stdout)
-
-            if "error" in data:
-                Domoticz.Error(
-                    "Life360: " + data["error"]
-                )
-                return
-
-            tiles = data["devices"].get("data",[]).get("items",[])
-
-            # Update or create devices
-            for tile in tiles:
-                deviceFound = False
-                deviceName=tile["deviceId"][:25]
-                tileLocation=(tile["latitude"], tile["longitude"])
-                distance=self.distance(tileLocation)
-                for Device in Devices:
-                    if ((deviceName == Devices[Device].DeviceID)):
-                        Devices[Device].Update(nValue=distance, sValue=str(distance), TimedOut=False)
-                        deviceFound = True
-                        leastDistance.append(distance)
-                        Domoticz.Debug("onStart:Tile '" + deviceName + "', device updated. Location: " + str(tileLocation))
-                        Domoticz.Log("onStart:Tile '" + deviceName + "', device updated. Location: " + str(tileLocation))
-
-                if deviceFound == False:
-                    Domoticz.Device(Name=deviceName, DeviceID=deviceName, TypeName="Distance", Unit=len(Devices)+1, Type=243, Subtype=27, Switchtype=0, Image=Images["life360"].ID, Used=1).Create()
-                    for Device in Devices:
-                        if ((deviceName == Devices[Device].DeviceID)):
-                            Devices[Device].Update(nValue=distance, sValue=str(distance), TimedOut=False)
-                            leastDistance.append(distance)
-                    Domoticz.Debug("onStart:Tile '" + deviceName + "', device was not found, created.")
-                    Domoticz.Log("onStart:Tile '" + deviceName + "', device updated.")
-      
-        except subprocess.TimeoutExpired:
-            Domoticz.Error("Life360: API timeout")
-
-        except subprocess.CalledProcessError as error:
-            Domoticz.Error(
-                "Life360: API-aanroep mislukt, exitcode " +
-                str(error.returncode)
-            )
-
-        except Exception as error:
-            Domoticz.Error(
-                "Life360: " + type(error).__name__
-            )
-
-        if leastDistance:
-            self.distanceInterval(min(leastDistance))
+        # Update Tile devices
+        Domoticz.Log("Life360: eerste Tile-update starten")
+        self.startUpdate()
 
     def onStop(self):
-        Domoticz.Log("onStop called")
-        while (threading.active_count() > 1):
-            time.sleep(1.0)
+        Domoticz.Log("Life360 plugin stopping")
+
+        self.stopping = True
+        self.stopProcess()
+
+        Domoticz.Log("Life360 plugin stopped")
 
     def onConnect(self, Connection, Status, Description):
         Domoticz.Log("onConnect called")
@@ -188,90 +129,245 @@ class BasePlugin:
 
     def onHeartbeat(self):
         # Domoticz.Log("onHeartbeat called time="+str(time.time()) + "run : " + str(self.runCounter) + " maxRuns: " + str(self.maxRuns))
+        if self.stopping:
+            return
+
+        # Controleer of het API-proces klaar is
+        if self.process is not None:
+            self.checkProcess()
+            return
+
         self.runCounter+=1
 
-        if self.runCounter <= self.maxRuns:
-            return False
+        if self.runCounter < self.maxRuns:
+            return
 
         self.runCounter=0
+        self.startUpdate()
 
-        # Create/Start update thread
-        if hasattr(self, "updateThread"):
-            if self.updateThread.is_alive():
-                return
-            else:
-                self.updateThread = threading.Thread(name="TileUpdateThread", target=BasePlugin.handleThread, args=(self,))
-                self.updateThread.start()
+    def startUpdate(self):
 
-    def handleThread(self):
-        leastDistance=[]
-        distance=0
+        if self.stopping or self.process is not None:
+            return
 
-        # Get Tile devices
         try:
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    Parameters["HomeFolder"] + "life360.py"
-                ],
-                input=Parameters["Mode1"] + "\n",
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=True
+            script = os.path.join(
+                Parameters["HomeFolder"],
+                "life360.py"
             )
 
-            data = json.loads(result.stdout)
+            self.stdinFile = tempfile.TemporaryFile(mode="w+t")
+            self.stdoutFile = tempfile.TemporaryFile(mode="w+t")
+            self.stderrFile = tempfile.TemporaryFile(mode="w+t")
 
-            if "error" in data:
-                Domoticz.Error(
-                    "Life360: " + data["error"]
-                )
-                return
+            # AccessToken naar tijdelijk bestand
+            self.stdinFile.write(Parameters["Mode1"] + "\n")
+            self.stdinFile.seek(0)
 
-            tiles = data["devices"].get("data",[]).get("items",[])
-
-            # Update or create devices
-            for tile in tiles:
-                deviceFound = False
-                deviceName=tile["deviceId"][:25]
-                tileLocation=(tile["latitude"], tile["longitude"])
-                distance=self.distance(tileLocation)
-                for Device in Devices:
-                    if ((deviceName == Devices[Device].DeviceID)):
-                        Devices[Device].Update(nValue=distance, sValue=str(distance), TimedOut=False)
-                        deviceFound = True
-                        leastDistance.append(distance)
-                        Domoticz.Debug("onHeartbeat:Tile '" + deviceName + "', device updated. Location: " + str(tileLocation))
-                        Domoticz.Log("onHeartbeat:Tile '" + deviceName + "', device updated. Location: " + str(tileLocation))
-
-                if deviceFound == False:
-                        Domoticz.Device(Name=deviceName, DeviceID=deviceName, TypeName="Distance", Unit=len(Devices)+1, Type=243, Subtype=27, Switchtype=0, Image=Images["life360"].ID, Used=1).Create()
-                        for Device in Devices:
-                            if ((deviceName == Devices[Device].DeviceID)):
-                                Devices[Device].Update(nValue=distance, sValue=str(distance), TimedOut=False)
-                                leastDistance.append(distance)
-                                Domoticz.Debug("onHeartbeat:Tile '" + deviceName + "', device was not found, created.")
-                                Domoticz.Log("onHeartbeat:Tile '" + deviceName + "', device created.")
-        
-        except subprocess.TimeoutExpired:
-            Domoticz.Error("Life360: API timeout")
-
-        except subprocess.CalledProcessError as error:
-            Domoticz.Error(
-                "Life360: API-aanroep mislukt, exitcode " +
-                str(error.returncode)
+            self.process = subprocess.Popen(
+                [sys.executable, script],
+                stdin=self.stdinFile,
+                stdout=self.stdoutFile,
+                stderr=self.stderrFile,
+                text=True
             )
+
+            self.processStart = time.monotonic()
+
+            Domoticz.Debug("Life360: API-proces gestart")
 
         except Exception as error:
             Domoticz.Error(
-                "Life360: " + type(error).__name__
+                "Life360: starten mislukt: " + str(error)
+            )
+            self.stopProcess()
+
+    def checkProcess(self):
+
+        if self.process is None:
+            return
+
+        # Controleer eerst of proces klaar is
+        returncode = self.process.poll()
+
+        if returncode is None:
+
+            elapsed = time.monotonic() - self.processStart
+
+            if elapsed >= self.timeout:
+                Domoticz.Error(
+                    "Life360: API timeout na 60 seconden"
+                )
+                self.stopProcess()
+
+            return
+
+        try:
+            self.stdoutFile.seek(0)
+            output = self.stdoutFile.read()
+
+            self.stderrFile.seek(0)
+            error = self.stderrFile.read()
+
+            self.stopProcess()
+
+            if returncode != 0:
+                Domoticz.Error(
+                    "Life360: API-aanroep mislukt, exitcode " +
+                    str(returncode) + ": " + error[:500]
+                )
+                return
+
+            data = json.loads(output)
+
+            if "error" in data:
+                Domoticz.Error(
+                    "Life360: " + str(data["error"])
+                )
+                return
+
+            self.updateTiles(data)
+
+        except Exception as error:
+            Domoticz.Error(
+                "Life360: verwerken API-resultaat mislukt: " +
+                str(error)
+            )
+            self.stopProcess()
+
+    def stopProcess(self):
+
+        process = self.process
+        self.process = None
+
+        if process is not None:
+            try:
+                if process.poll() is None:
+                    process.kill()
+
+                process.wait(timeout=5)
+
+            except Exception as error:
+                Domoticz.Error(
+                    "Life360: proces stoppen mislukt: " +
+                    str(error)
+                )
+
+            finally:
+                if process.stdin is not None:
+                    try:
+                        process.stdin.close()
+                    except Exception:
+                        pass
+
+        for file in (self.stdinFile, self.stdoutFile, self.stderrFile):
+            if file is not None:
+                try:
+                    file.close()
+                except Exception:
+                    pass
+
+        self.stdoutFile = None
+        self.stderrFile = None
+        self.stdinFile = None
+        self.processStart = None
+
+    def updateTiles(self, data):
+
+        leastDistance = []
+
+        try:
+            tiles = data.get("devices", {}).get("data", {}).get("items", [])
+
+            for tile in tiles:
+
+                try:
+                    deviceName = str(tile["deviceId"])[:25]
+
+                    tileLocation = (
+                        float(tile["latitude"]),
+                        float(tile["longitude"])
+                    )
+
+                    distance = self.distance(tileLocation)
+
+                    deviceFound = False
+
+                    # Bestaand device zoeken
+                    for Device in Devices:
+
+                        if deviceName == Devices[Device].DeviceID:
+
+                            Devices[Device].Update(
+                                nValue=distance,
+                                sValue=str(distance),
+                                TimedOut=False
+                            )
+
+                            deviceFound = True
+                            break
+
+                    # Nieuw device aanmaken
+                    if not deviceFound:
+
+                        Domoticz.Device(
+                            Name=deviceName,
+                            DeviceID=deviceName,
+                            TypeName="Distance",
+                            Unit=len(Devices) + 1,
+                            Type=243,
+                            Subtype=27,
+                            Switchtype=0,
+                            Image=Images["Life360"].ID,
+                            Used=1
+                        ).Create()
+
+                        for Device in Devices:
+
+                            if deviceName == Devices[Device].DeviceID:
+
+                                Devices[Device].Update(
+                                    nValue=distance,
+                                    sValue=str(distance),
+                                    TimedOut=False
+                                )
+                                break
+
+                        Domoticz.Log(
+                            "Life360: Tile '" +
+                            deviceName +
+                            "' aangemaakt"
+                        )
+
+                    leastDistance.append(distance)
+
+                    Domoticz.Log(
+                        "Life360: Tile '" +
+                        deviceName +
+                        "' bijgewerkt. Locatie: " +
+                        str(tileLocation) +
+                        ", afstand: " +
+                        str(distance) + " cm"
+                    )
+
+                except Exception as error:
+
+                    Domoticz.Error(
+                        "Life360: fout bij Tile " +
+                        str(tile.get("deviceId", "onbekend")) +
+                        ": " + str(error)
+                    )
+
+            if leastDistance:
+                self.distanceInterval(min(leastDistance))
+
+        except Exception as error:
+
+            Domoticz.Error(
+                "Life360: verwerken devices mislukt: " +
+                str(error)
             )
 
-        if leastDistance:
-            self.distanceInterval(min(leastDistance))
-
-    
     def distance(self, tileLocation):
        distanceMatrix = haversine(tileLocation, self.homeLocation, unit=Unit.METERS)
 
@@ -285,7 +381,9 @@ class BasePlugin:
             self.maxRuns = 10
         elif distance >= 50000 and distance < 100000:
             self.maxRuns = 60
-        elif distance < self.minDistance or distance > 100000:
+        elif distance < self.minDistance or distance >= 100000:
+            self.maxRuns = 150
+        else:
             self.maxRuns = 150
         Domoticz.Log('maxRuns p/heartbeat set to: '+ str(self.maxRuns))
 
@@ -323,22 +421,3 @@ def onDisconnect(Connection):
 def onHeartbeat():
     global _plugin
     _plugin.onHeartbeat()
-
-# Generic helper functions
-def DumpConfigToLog():
-    for x in Parameters:
-        if Parameters[x] != "":
-            Domoticz.Debug( "'" + x + "':'" + str(Parameters[x]) + "'")
-    Domoticz.Debug("Device count: " + str(len(Devices)))
-    for DeviceName in Devices:
-        Device = Devices[DeviceName]
-        Domoticz.Debug("Device ID:       '" + str(Device.DeviceID) + "'")
-        Domoticz.Debug("--->Unit Count:      '" + str(Device.Unit) + "'")
-        for UnitNo in Device.Unit:
-            Unit = Device.Unit[UnitNo]
-            Domoticz.Debug("--->Unit:           " + str(UnitNo))
-            Domoticz.Debug("--->Unit Name:     '" + Unit.Name + "'")
-            Domoticz.Debug("--->Unit nValue:    " + str(Unit.nValue))
-            Domoticz.Debug("--->Unit sValue:   '" + Unit.sValue + "'")
-            Domoticz.Debug("--->Unit LastLevel: " + str(Unit.LastLevel))
-    return
